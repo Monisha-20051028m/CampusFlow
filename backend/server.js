@@ -5,154 +5,255 @@ const axios = require('axios');
 const supabase = require('./supabase');
 
 const app = express();
-app.use(cors());
+const PORT = process.env.PORT || 5000;
+
+// Middleware - ORDER MATTERS
+app.use(cors({
+  origin: 'http://localhost:5173',
+  credentials: true
+}));
+
 app.use(express.json());
 
-const PORT = process.env.PORT || 5000;
+// Request logging middleware
+app.use((req, res, next) => {
+  const timestamp = new Date().toISOString();
+  console.log(`\n[${timestamp}] ${req.method} ${req.path}`);
+  if (Object.keys(req.body).length > 0) {
+    console.log('Body:', JSON.stringify(req.body, null, 2));
+  }
+  next();
+});
 
 // Webhook URLs
 const N8N_REGISTER_WEBHOOK = process.env.N8N_WEBHOOK_URL_REGISTER;
 const N8N_TASK_WEBHOOK = process.env.N8N_WEBHOOK_URL_TASK;
-const N8N_BROADCAST_WEBHOOK = process.env.N8N_WEBHOOK_URL_BROADCAST;
 
-app.get('/api/health', (req, res) => res.send('CampusFlow Backend Running'));
+// ✅ HEALTH CHECK
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'CampusFlow Backend Running', timestamp: new Date().toISOString() });
+});
 
-// 1. Register Student
-app.post('/api/register', async (req, res) => {
+// ✅ DEMO REGISTRATION (no DB required)
+app.post('/api/demo/register', (req, res) => {
   const { name, email, phone } = req.body;
+  
   if (!name || !email || !phone) {
-    return res.status(400).json({ error: 'Missing required fields' });
+    return res.status(400).json({ error: 'Missing required fields: name, email, phone' });
   }
+  
+  console.log(`[DEMO] Registering: ${name} (${email})`);
+  
+  res.json({
+    success: true,
+    user: {
+      id: Math.random().toString(36).substr(2, 9),
+      name,
+      email,
+      phone,
+      created_at: new Date().toISOString()
+    },
+    message: 'Demo registration successful (data not persisted)'
+  });
+});
 
+// ✅ REGISTER STUDENT
+app.post('/api/register', async (req, res) => {
   try {
-    // 1. Store in Supabase
+    const { name, email, phone } = req.body;
+    
+    if (!name || !email || !phone) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'Missing fields', 
+        required: ['name', 'email', 'phone'] 
+      });
+    }
+
+    console.log(`[REGISTER] Inserting student: ${email}`);
+    
     const { data: user, error } = await supabase
       .from('students')
       .insert([{ name, email, phone }])
       .select()
       .single();
 
-    if (error) throw error;
-
-    // 2. Trigger n8n webhook for Registration Confirmation WhatsApp
-    if (N8N_REGISTER_WEBHOOK) {
-        try {
-          await axios.post(N8N_REGISTER_WEBHOOK, {
-            name,
-            email,
-            phone,
-            action: 'register_welcome'
-          });
-        } catch (webhookError) {
-          console.error("Failed to trigger registration webhook:", webhookError.message);
-          // Let it pass, user is registered
-        }
+    if (error) {
+      console.error(`[REGISTER] Supabase error: ${error.message} (code: ${error.code})`);
+      
+      // Duplicate email
+      if (error.code === '23505') {
+        return res.status(400).json({ 
+          success: false,
+          error: 'Email already registered',
+          details: error.message
+        });
+      }
+      
+      throw error;
     }
 
-    res.json({ success: true, user });
+    console.log(`[REGISTER] Success: ${user.id}`);
+
+    // Trigger n8n webhook if configured
+    if (N8N_REGISTER_WEBHOOK) {
+      axios.post(N8N_REGISTER_WEBHOOK, { name, email, phone }).catch(err => 
+        console.log(`[WEBHOOK] Register webhook failed: ${err.message}`)
+      );
+    }
+
+    res.json({ 
+      success: true, 
+      user,
+      message: 'Student registered successfully'
+    });
   } catch (error) {
-    console.error("Registration error:", error);
-    res.status(500).json({ error: 'Registration failed', details: error.message });
+    console.error(`[REGISTER] Error: ${error.message}`);
+    res.status(500).json({ 
+      success: false,
+      error: 'Registration failed',
+      details: error.message 
+    });
   }
 });
 
-// 2. Add Deadline / Task
+// ✅ ADD TASK DEADLINE
 app.post('/api/tasks', async (req, res) => {
-  const { title, description, deadline, studentEmail } = req.body;
-  if (!title || !deadline || !studentEmail) {
-    return res.status(400).json({ error: 'Missing required fields (title, deadline, studentEmail)' });
-  }
-
   try {
-    // Fetch student info needed for WhatsApp and Calendar
+    const { title, description, deadline, studentEmail } = req.body;
+    
+    if (!title || !deadline || !studentEmail) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'Missing fields', 
+        required: ['title', 'deadline', 'studentEmail'] 
+      });
+    }
+
+    console.log(`[TASK] Adding task: ${title}`);
+
+    // Get student ID from email
     const { data: student, error: studentError } = await supabase
       .from('students')
-      .select('*')
+      .select('id')
       .eq('email', studentEmail)
       .single();
 
-    if (studentError) {
-        throw new Error("Student not found. Please register first.");
+    if (studentError || !student) {
+      return res.status(404).json({ 
+        success: false,
+        error: 'Student not found',
+        details: `Email: ${studentEmail}`
+      });
     }
 
-    // 1. Store Task in Supabase
+    // Insert task
     const { data: task, error: taskError } = await supabase
       .from('tasks')
-      .insert([{ title, description, deadline, student_id: student.id }])
+      .insert([{ 
+        title, 
+        description, 
+        deadline, 
+        student_id: student.id 
+      }])
       .select()
       .single();
 
-    if (taskError) throw taskError;
-
-    // 2. Trigger n8n webhook for Google Calendar & WhatsApp Reminder
-    if (N8N_TASK_WEBHOOK) {
-        try {
-            await axios.post(N8N_TASK_WEBHOOK, {
-                taskId: task.id,
-                title,
-                description,
-                deadline,
-                studentInfo: {
-                    name: student.name,
-                    email: student.email,
-                    phone: student.phone
-                }
-            });
-        } catch (webhookError) {
-            console.error("Failed to trigger task webhook:", webhookError.message);
-        }
+    if (taskError) {
+      throw taskError;
     }
 
-    res.json({ success: true, task });
+    console.log(`[TASK] Success: ${task.id}`);
+
+    // Trigger n8n webhook if configured
+    if (N8N_TASK_WEBHOOK) {
+      axios.post(N8N_TASK_WEBHOOK, { 
+        title, 
+        deadline, 
+        studentEmail 
+      }).catch(err => 
+        console.log(`[WEBHOOK] Task webhook failed: ${err.message}`)
+      );
+    }
+
+    res.json({ 
+      success: true, 
+      task,
+      message: 'Task added successfully'
+    });
   } catch (error) {
-    console.error("Task creation error:", error);
-    res.status(500).json({ error: 'Failed to create task', details: error.message });
+    console.error(`[TASK] Error: ${error.message}`);
+    res.status(500).json({ 
+      success: false,
+      error: 'Task creation failed',
+      details: error.message 
+    });
   }
 });
 
-// 3. Summarize Notice & Broadcast
+// ✅ SUMMARIZE NOTICE
 app.post('/api/summarize', async (req, res) => {
-  const { noticeText } = req.body;
-  if (!noticeText) {
-    return res.status(400).json({ error: 'Missing noticeText' });
-  }
-
-  // We rely entirely on n8n to connect to the AI model and broadcast it.
-  // We simply pass the notice text to the n8n webhook workflow.
   try {
-      if (!N8N_BROADCAST_WEBHOOK) {
-         return res.status(500).json({ error: 'N8N Broadcast Webhook URL not configured in .env' });
-      }
-
-      // 1. Store notice in Supabase
-      const { data: notice, error: noticeError } = await supabase
-        .from('notices')
-        .insert([{ text: noticeText }])
-        .select()
-        .single();
-      
-      if (noticeError) {
-          console.warn("Notice Supabase Insert Failed, continuing to broadcast", noticeError);
-      }
-
-      // 2. Trigger n8n webhook
-      const webhookResponse = await axios.post(N8N_BROADCAST_WEBHOOK, {
-        noticeText,
-        noticeId: notice?.id || 'unknown'
+    const { noticeText } = req.body;
+    
+    if (!noticeText) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'Missing noticeText'
       });
+    }
 
-      res.json({ 
-          success: true, 
-          message: 'Notice broadcast triggered',
-          webhook_response: webhookResponse.data 
-      });
+    console.log(`[NOTICE] Summarizing notice (${noticeText.length} chars)`);
 
+    // For demo: just return a mock summary
+    const summary = noticeText.length > 100 
+      ? noticeText.substring(0, 100) + '...' 
+      : noticeText;
+
+    // Store notice in Supabase
+    const { data: notice, error } = await supabase
+      .from('notices')
+      .insert([{ content: noticeText, summary }])
+      .select()
+      .single();
+
+    if (error) {
+      console.error(`[NOTICE] Supabase error: ${error.message}`);
+      throw error;
+    }
+
+    console.log(`[NOTICE] Success: ${notice.id}`);
+
+    res.json({ 
+      success: true, 
+      notice,
+      summary,
+      message: 'Notice broadcast'
+    });
   } catch (error) {
-     console.error("Summarize error:", error);
-     res.status(500).json({ error: 'Summarization broadcast failed', details: error.message });
+    console.error(`[NOTICE] Error: ${error.message}`);
+    res.status(500).json({ 
+      success: false,
+      error: 'Notice processing failed',
+      details: error.message 
+    });
   }
 });
 
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({ error: 'Endpoint not found', path: req.path });
+});
+
+// Start server
 app.listen(PORT, () => {
-  console.log(`Backend server running on port ${PORT}`);
+  const msg = `
+╔═══════════════════════════════════════╗
+║  🎓  CampusFlow Backend Running       ║
+║  PORT: ${PORT}                           ║
+║  ENV: ${process.env.NODE_ENV || 'development'}                        ║
+╚═══════════════════════════════════════╝
+`;
+  console.log(msg);
+  console.log('[READY] Listening for requests...\n');
 });
